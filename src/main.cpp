@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <system_error>
 #include <optional>
+#include <cstdio>
+#include <sys/wait.h>
 
 using namespace std;
 
@@ -19,6 +21,10 @@ int main() {
 
         if(!getline(cin, input)) {
             break;
+        }
+
+        if (input.empty()) {
+            continue;
         }
 
         if (input == "exit") {
@@ -52,7 +58,35 @@ int main() {
                 cout << '\n';
             }
         } else {
-            cout << "You entered: " << input << endl;
+            auto result = findExecutable(input);
+
+            if (result) {
+                pid_t pid = fork();
+
+                if (pid == 0) {
+                    char* program = input.data();
+                    char* args[] = {
+                        program,
+                        nullptr
+                    };
+
+                    execv(result->c_str(), args);
+                    perror("execv");
+                    _exit(127);
+
+                } else if (pid > 0) {
+                    int status;
+
+                    if (waitpid(pid, &status, 0) == -1) {
+                        perror("waitpid");
+                        return 1;
+                    }
+                } else {
+                    perror("fork");
+                }
+            } else {
+                cout << input << ": command not found\n";
+            }
         }
     }
 }
