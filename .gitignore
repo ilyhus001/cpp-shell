@@ -18,3 +18,8 @@
 # OS files
 .DS_Store
 Thumbs.db
+
+# Swap files
+*.swp
+*.swo
+*.swn
