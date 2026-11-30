@@ -29,6 +29,7 @@ optional<filesystem::path> findExecutable(const string& command);
 ParseResult tokenize(const string& commandLine);
 
 int main() {
+    char buffer[4096];
     string input;
 
     while (true) {
@@ -80,7 +81,7 @@ int main() {
                 cout << '\n';      
         } else if (command == "type") {
             if(arguments.size() > 1) {
-                if (arguments[1] == "echo" || arguments[1] == "exit" || arguments[1] == "type") {
+                if (arguments[1] == "echo" || arguments[1] == "exit" || arguments[1] == "type" || arguments[1] == "pwd" || arguments[1] == "cd") {
                     cout << arguments[1] << " is a shell builtin\n";
                 } else {
                     auto result = findExecutable(arguments[1]);
@@ -93,6 +94,26 @@ int main() {
                 }
             } else {
                 cout << '\n';
+            }
+        } else if (command == "pwd") {
+            if (!getcwd(buffer, sizeof(buffer))) {
+                perror("pwd");
+            } else {
+                cout << buffer << '\n';
+            }
+        } else if (command == "cd") {
+            if (arguments.size() > 1) {
+                if (chdir(arguments[1].c_str()) == -1) {
+                    perror("cd");
+                }
+            } else {
+                const char* home = getenv("HOME");
+
+                if (home == nullptr) {
+                    cerr << "cd: HOME not set\n";
+                } else if (chdir(home) == -1) {
+                    perror("cd");
+                }
             }
         } else {
             
@@ -125,7 +146,7 @@ int main() {
                     perror("fork");
                 }
             } else {
-                cout << arguments[0] << ": command not found\n";
+                cerr << arguments[0] << ": command not found\n";
             }
         }
     }
