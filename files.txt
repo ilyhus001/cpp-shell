@@ -1,8 +1,0 @@
-build
-errors.txt
-files.txt
-input.txt
-myshell
-output.txt
-redirection_test
-src
