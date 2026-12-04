@@ -28,7 +28,8 @@ enum class TokenType
     RedirectAppend,
     RedirectInput,
     RedirectError,
-    RedirectErrorAppend
+    RedirectErrorAppend,
+    Pipe
 };
 
 struct Token
@@ -53,13 +54,21 @@ struct Command
     bool errorAppend = false;
 };
 
+bool isBuiltin(const string &command);
 optional<filesystem::path> findExecutable(const string &command);
 ParseResult tokenize(const string &commandLine);
 optional<Command> parseCommand(const vector<Token> &tokens);
+optional<vector<Command>> parsePipeline(const vector<Token> &tokens);
+bool redirectFile(const string &filename, int targetFd, bool append);
+
+void executeEcho(const vector<string> &arguments);
+void executePwd();
+void executeType(const vector<string> &arguments);
+void executeExternal(const Command &command);
+void executeBuiltinInChild(const Command &command);
 
 int main()
 {
-    char buffer[4096];
     string input;
 
     while (true)
@@ -98,13 +107,147 @@ int main()
 
         // vector<string> arguments = result.arguments;
         ///////////////////////// TEMP ///////////////////////////////////////
-        auto parsed = parseCommand(result.arguments);
-
-        if (!parsed)
+        if (result.arguments.empty())
         {
-            cerr << "syntax error: invalid redirection\n";
             continue;
         }
+
+        auto pipeline = parsePipeline(result.arguments);
+        if (!pipeline)
+        {
+            cerr << "syntax error: invalid pipeline\n";
+            continue;
+        }
+
+        if (pipeline->size() > 1)
+        {
+            if (pipeline->size() != 2)
+            {
+                cerr << "Only two-command pipelines are supported for now\n";
+                continue;
+            }
+
+            bool containsUnsupportedBuiltin = false;
+
+            for (size_t i = 0; i < pipeline->size(); i++)
+            {
+                const Command &stage = (*pipeline)[i];
+                const string &name = stage.arguments[0];
+
+                if (!isBuiltin(name))
+                {
+                    continue;
+                }
+
+                bool supportedBuiltin =
+                    (name == "echo" || name == "pwd" || name == "type") &&
+                    !stage.inputFile &&
+                    !stage.outputFile &&
+                    !stage.errorFile;
+
+                if (!supportedBuiltin)
+                {
+                    containsUnsupportedBuiltin = true;
+                    break;
+                }
+            }
+
+            if (containsUnsupportedBuiltin)
+            {
+                cerr << "This built-in pipeline is not supported yet\n";
+                continue;
+            }
+
+            int pipefd[2];
+
+            if (pipe(pipefd) == -1)
+            {
+                perror("pipe");
+                continue;
+            }
+
+            cout << flush;
+
+            pid_t pid1 = fork();
+            if (pid1 == -1)
+            {
+                perror("fork");
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                continue;
+            }
+
+            if (pid1 == 0)
+            {
+                if (dup2(pipefd[1], STDOUT_FILENO) == -1)
+                {
+                    perror("dup2");
+                    close(pipefd[0]);
+                    close(pipefd[1]);
+                    _exit(1);
+                }
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                executeBuiltinInChild((*pipeline)[0]);
+
+                executeExternal((*pipeline)[0]);
+            }
+
+            pid_t pid2 = fork();
+
+            if (pid2 == -1)
+            {
+                perror("fork");
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                if (waitpid(pid1, nullptr, 0) == -1)
+                {
+                    perror("waitpid");
+                }
+                continue;
+            }
+
+            if (pid2 == 0)
+            {
+                if (dup2(pipefd[0], STDIN_FILENO) == -1)
+                {
+                    perror("dup2");
+                    close(pipefd[0]);
+                    close(pipefd[1]);
+                    _exit(1);
+                }
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                executeBuiltinInChild((*pipeline)[1]);
+
+                executeExternal((*pipeline)[1]);
+            }
+
+            close(pipefd[0]);
+            close(pipefd[1]);
+
+            if (waitpid(pid1, nullptr, 0) == -1)
+            {
+                perror("waitpid");
+            }
+
+            if (waitpid(pid2, nullptr, 0) == -1)
+            {
+                perror("waitpid");
+            }
+
+            continue;
+        }
+
+        Command *parsed = &pipeline->front();
 
         vector<string> arguments = parsed->arguments;
 
@@ -122,7 +265,10 @@ int main()
         }
         ///////////////////////// TEMP ///////////////////////////////////////
 
-        bool redirectBuiltin = (parsed->outputFile || parsed->errorFile) && (command == "echo" || command == "pwd" || command == "type");
+        bool redirectBuiltin = (parsed->outputFile || parsed->errorFile) &&
+                               isBuiltin(command) &&
+                               command != "cd" &&
+                               command != "exit";
 
         int savedStdout = -1;
         int savedStderr = -1;
@@ -141,24 +287,11 @@ int main()
                     continue;
                 }
 
-                int fd = open(parsed->outputFile->c_str(), O_WRONLY | O_CREAT | (parsed->append ? O_APPEND : O_TRUNC), 0644);
-
-                if (fd == -1)
+                if (!redirectFile(*parsed->outputFile, STDOUT_FILENO, parsed->append))
                 {
-                    perror("open");
                     close(savedStdout);
                     continue;
                 }
-
-                if (dup2(fd, STDOUT_FILENO) == -1)
-                {
-                    perror("dup2");
-                    close(fd);
-                    close(savedStdout);
-                    continue;
-                }
-
-                close(fd);
             }
 
             if (parsed->errorFile)
@@ -168,42 +301,39 @@ int main()
                 if (savedStderr == -1)
                 {
                     perror("dup");
+
                     if (savedStdout != -1)
                     {
-                        dup2(savedStdout, STDOUT_FILENO);
+                        if (dup2(savedStdout, STDOUT_FILENO) == -1)
+                        {
+                            perror("dup2 restore");
+                            close(savedStdout);
+                            return 1;
+                        }
+
                         close(savedStdout);
                     }
                     continue;
                 }
 
-                int fd = open(parsed->errorFile->c_str(), O_WRONLY | O_CREAT | (parsed->errorAppend ? O_APPEND : O_TRUNC), 0644);
-
-                if (fd == -1)
+                if (!redirectFile(*parsed->errorFile, STDERR_FILENO, parsed->errorAppend))
                 {
-                    perror("open");
                     close(savedStderr);
+
                     if (savedStdout != -1)
                     {
-                        dup2(savedStdout, STDOUT_FILENO);
+                        if (dup2(savedStdout, STDOUT_FILENO) == -1)
+                        {
+                            perror("dup2 restore");
+                            close(savedStdout);
+                            return 1;
+                        }
+
                         close(savedStdout);
                     }
+
                     continue;
                 }
-
-                if (dup2(fd, STDERR_FILENO) == -1)
-                {
-                    perror("dup2");
-                    close(fd);
-                    close(savedStderr);
-                    if (savedStdout != -1)
-                    {
-                        dup2(savedStdout, STDOUT_FILENO);
-                        close(savedStdout);
-                    }
-                    continue;
-                }
-
-                close(fd);
             }
         }
 
@@ -214,54 +344,15 @@ int main()
 
         if (command == "echo")
         {
-            for (size_t i = 1; i < arguments.size(); i++)
-            {
-
-                if (i > 1)
-                {
-                    cout << ' ';
-                }
-                cout << arguments[i];
-            }
-            cout << '\n';
+            executeEcho(arguments);
         }
         else if (command == "type")
         {
-            if (arguments.size() > 1)
-            {
-                if (arguments[1] == "echo" || arguments[1] == "exit" || arguments[1] == "type" || arguments[1] == "pwd" || arguments[1] == "cd")
-                {
-                    cout << arguments[1] << " is a shell builtin\n";
-                }
-                else
-                {
-                    auto result = findExecutable(arguments[1]);
-
-                    if (result)
-                    {
-                        cout << arguments[1] << " is " << result->string() << '\n';
-                    }
-                    else
-                    {
-                        cout << arguments[1] << ": not found\n";
-                    }
-                }
-            }
-            else
-            {
-                cout << '\n';
-            }
+            executeType(arguments);
         }
         else if (command == "pwd")
         {
-            if (!getcwd(buffer, sizeof(buffer)))
-            {
-                perror("pwd");
-            }
-            else
-            {
-                cout << buffer << '\n';
-            }
+            executePwd();
         }
         else if (command == "cd")
         {
@@ -288,105 +379,25 @@ int main()
         }
         else
         {
+            pid_t pid = fork();
 
-            auto result = findExecutable(arguments[0]);
-
-            if (result)
+            if (pid == 0)
             {
-                pid_t pid = fork();
+                executeExternal(*parsed);
+            }
+            else if (pid > 0)
+            {
+                int status;
 
-                if (pid == 0)
+                if (waitpid(pid, &status, 0) == -1)
                 {
-                    vector<char *> argv;
-
-                    for (size_t i = 0; i < arguments.size(); i++)
-                    {
-                        argv.push_back(arguments[i].data());
-                    }
-
-                    argv.push_back(nullptr);
-
-                    if (parsed->errorFile)
-                    {
-                        int fd = open(parsed->errorFile->c_str(), O_WRONLY | O_CREAT | (parsed->errorAppend ? O_APPEND : O_TRUNC), 0644);
-
-                        if (fd == -1)
-                        {
-                            perror("open");
-                            _exit(1);
-                        }
-
-                        if (dup2(fd, STDERR_FILENO) == -1)
-                        {
-                            perror("dup2");
-                            close(fd);
-                            _exit(1);
-                        }
-
-                        close(fd);
-                    }
-
-                    if (parsed->inputFile)
-                    {
-                        int fd = open(parsed->inputFile->c_str(), O_RDONLY);
-                        if (fd == -1)
-                        {
-                            perror("open");
-                            _exit(1);
-                        }
-
-                        if (dup2(fd, STDIN_FILENO) == -1)
-                        {
-                            perror("dup2");
-                            close(fd);
-                            _exit(1);
-                        }
-
-                        close(fd);
-                    }
-
-                    if (parsed->outputFile)
-                    {
-                        int fd = open(parsed->outputFile->c_str(), O_WRONLY | O_CREAT | (parsed->append ? O_APPEND : O_TRUNC), 0644);
-
-                        if (fd == -1)
-                        {
-                            perror("open");
-                            _exit(1);
-                        }
-
-                        if (dup2(fd, STDOUT_FILENO) == -1)
-                        {
-                            perror("dup2");
-                            close(fd);
-                            _exit(1);
-                        }
-
-                        close(fd);
-                    }
-
-                    execv(result->c_str(), argv.data());
-                    perror("execv");
-                    _exit(127);
-                }
-                else if (pid > 0)
-                {
-                    int status;
-
-                    if (waitpid(pid, &status, 0) == -1)
-                    {
-                        perror("waitpid");
-                        return 1;
-                    }
-                }
-                else
-                {
-                    perror("fork");
+                    perror("waitpid");
+                    return 1;
                 }
             }
             else
             {
-                cerr << arguments[0] << ": command not found\n";
+                perror("fork");
             }
         }
 
@@ -500,6 +511,19 @@ ParseResult tokenize(const string &commandLine)
             continue;
         }
 
+        if (commandLine[i] == '|' && !inSingleQuotes && !inDoubleQuotes)
+        {
+            if (wordStarted)
+            {
+                tokens.push_back({word, TokenType::Word});
+                wordStarted = false;
+                word.clear();
+            }
+
+            tokens.push_back({"|", TokenType::Pipe});
+            continue;
+        }
+
         if (commandLine[i] == '>' && !inSingleQuotes && !inDoubleQuotes)
         {
             if (wordStarted)
@@ -584,7 +608,6 @@ ParseResult tokenize(const string &commandLine)
 
 optional<Command> parseCommand(const vector<Token> &tokens)
 {
-
     Command command;
 
     for (size_t i = 0; i < tokens.size(); i++)
@@ -620,4 +643,217 @@ optional<Command> parseCommand(const vector<Token> &tokens)
     }
 
     return command;
+}
+
+optional<vector<Command>> parsePipeline(const vector<Token> &tokens)
+{
+    vector<Command> commands;
+    vector<Token> currentCommand;
+
+    for (const Token &token : tokens)
+    {
+        if (token.type == TokenType::Pipe)
+        {
+            auto command = parseCommand(currentCommand);
+            if (!command || command->arguments.empty())
+            {
+                return nullopt;
+            }
+
+            currentCommand.clear();
+
+            commands.push_back(*command);
+            continue;
+        }
+
+        currentCommand.push_back(token);
+    }
+
+    auto command = parseCommand(currentCommand);
+    if (!command || command->arguments.empty())
+    {
+        return nullopt;
+    }
+
+    commands.push_back(*command);
+
+    return commands;
+}
+
+bool redirectFile(const string &filename, int targetFd, bool append)
+{
+
+    int fd = -1;
+
+    if (targetFd == STDIN_FILENO)
+    {
+        fd = open(filename.c_str(), O_RDONLY);
+    }
+    else
+    {
+        fd = open(filename.c_str(), O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
+    }
+
+    if (fd == -1)
+    {
+        perror("open");
+        return false;
+    }
+
+    if (dup2(fd, targetFd) == -1)
+    {
+        perror("dup2");
+        if (fd != targetFd)
+        {
+            close(fd);
+        }
+        return false;
+    }
+
+    if (fd != targetFd)
+    {
+        close(fd);
+    }
+    return true;
+}
+
+void executeExternal(const Command &command)
+{
+    auto executable = findExecutable(command.arguments[0]);
+
+    if (!executable)
+    {
+        cerr << command.arguments[0] << ": command not found\n"
+             << flush;
+        _exit(127);
+    }
+
+    if (command.errorFile)
+    {
+        if (!redirectFile(*command.errorFile, STDERR_FILENO, command.errorAppend))
+        {
+            _exit(1);
+        }
+    }
+
+    if (command.inputFile)
+    {
+        if (!redirectFile(*command.inputFile, STDIN_FILENO, false))
+        {
+            _exit(1);
+        }
+    }
+
+    if (command.outputFile)
+    {
+        if (!redirectFile(*command.outputFile, STDOUT_FILENO, command.append))
+        {
+            _exit(1);
+        }
+    }
+
+    vector<string> arguments = command.arguments;
+    vector<char *> argv;
+
+    for (string &arg : arguments)
+    {
+        argv.push_back(arg.data());
+    }
+
+    argv.push_back(nullptr);
+
+    execv(executable->c_str(), argv.data());
+
+    perror("execv");
+    _exit(127);
+}
+
+void executeEcho(const vector<string> &arguments)
+{
+    for (size_t i = 1; i < arguments.size(); i++)
+    {
+
+        if (i > 1)
+        {
+            cout << ' ';
+        }
+        cout << arguments[i];
+    }
+    cout << '\n';
+}
+
+void executePwd()
+{
+    char buffer[4096];
+
+    if (!getcwd(buffer, sizeof(buffer)))
+    {
+        perror("pwd");
+    }
+    else
+    {
+        cout << buffer << '\n';
+    }
+}
+
+void executeType(const vector<string> &arguments)
+{
+    if (arguments.size() > 1)
+    {
+        if (isBuiltin(arguments[1]))
+        {
+            cout << arguments[1] << " is a shell builtin\n";
+        }
+        else
+        {
+            auto result = findExecutable(arguments[1]);
+
+            if (result)
+            {
+                cout << arguments[1] << " is " << result->string() << '\n';
+            }
+            else
+            {
+                cout << arguments[1] << ": not found\n";
+            }
+        }
+    }
+    else
+    {
+        cout << '\n';
+    }
+}
+
+bool isBuiltin(const string &command)
+{
+    return command == "echo" ||
+           command == "type" ||
+           command == "pwd" ||
+           command == "cd" ||
+           command == "exit";
+}
+
+void executeBuiltinInChild(const Command &command)
+{
+    const string &name = command.arguments[0];
+
+    if (name == "echo")
+    {
+        executeEcho(command.arguments);
+    }
+    else if (name == "pwd")
+    {
+        executePwd();
+    }
+    else if (name == "type")
+    {
+        executeType(command.arguments);
+    }
+    else
+    {
+        return;
+    }
+
+    cout << flush;
+    _exit(0);
 }
